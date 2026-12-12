@@ -877,7 +877,16 @@ def save_devices(devices):
         writer = csv.DictWriter(file, fieldnames=get_fieldnames())
         writer.writeheader()
         writer.writerows(devices)
-    os.replace(tmp_path, DEVICES_FILE)
+    # On Windows, os.replace can fail with PermissionError if another reader
+    # (e.g. the SOC dashboard) momentarily holds the file open; retry briefly.
+    for attempt in range(5):
+        try:
+            os.replace(tmp_path, DEVICES_FILE)
+            return
+        except PermissionError:
+            if attempt == 4:
+                raise
+            time.sleep(0.05)
 
 
 def update_device_readings(device_index, updated_data):
@@ -2396,7 +2405,7 @@ def _api_sensor_reading_impl():
     expected_sig = hmac.new(SHARED_SECRET.encode('utf-8'), msg.encode('utf-8'), hashlib.sha256).hexdigest()
 
     if not hmac.compare_digest(expected_sig, signature):
-        print("Invalid HMAC signature rejected", "expected", expected_sig, "received", signature)
+        print("Invalid HMAC signature rejected")
         update_last_api_transaction(
             payload=data,
             http_status=401,

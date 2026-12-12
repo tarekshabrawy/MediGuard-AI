@@ -4,21 +4,28 @@ MediGuard AI - attack tests from Kali
 2. One-time setup (asks for the server IP and the HMAC secret):
        chmod +x setup_kali.sh run_tests.sh
        ./setup_kali.sh
-   The HMAC secret is the MEDIGUARD_HMAC_SECRET line in SETUP_ENV_VALUES.txt
-   on the server PC.
+   The HMAC secret is the MEDIGUARD_HMAC_SECRET value from the server's .env
+   file. Get it from the server operator over a private channel; never commit it.
 3. Local network test (server must be running: python app.py):
-       ./run_tests.sh local          (all 10 tests in a few seconds)
+       ./run_tests.sh local          (full suite in a few seconds)
        ./run_tests.sh local step     (pauses before each test for screenshots)
 4. VPN test (connect Kali to the VPN first):
        ./run_tests.sh vpn <SERVER-VPN-IP>        (or add: step)
 5. Send results_local.txt and results_vpn.txt in the chat.
 
-Tip: after test 03 (invalid HMAC), screenshot the SOC Dashboard on the server
-for the paper (soc_dashboard.png).
-
-NEW TESTS (added after the review)
-  test_13_concurrent_replay.py  20 identical signed copies at once -> expect 1 accepted, 19 rejected (x3 rounds)
-  test_12_flooding.py           invalid requests at 10/25/50 req/s for 10 s each; the server should answer 429
-                                above 20 req/s. Screenshot the dashboard during it: the real ESP32 must stay online.
-  test_11 now also prints median and P95.
-All three run automatically at the end of ./run_tests.sh and are saved in results_<mode>.txt.
+The harness contains 13 test scripts:
+  T1  (test_01)  valid HMAC reading (reference)
+  T2  (test_02)  missing security fields
+  T3  (test_03)  invalid HMAC signature
+  T4  (test_04)  replay attack
+  T5  (test_05)  message tampering after signing
+  T6  (test_06)  unknown sensor ID
+  T7  (test_07)  malformed JSON
+  T8  (test_08)  impossible sensor values
+  T9  (test_09)  old timestamp
+  T10 (test_10)  repeated invalid requests
+  T11 (test_11)  response-time measurement
+  T12 (test_12)  request flooding / rate limiting
+  T13 (test_13)  concurrent replay
+T14 (isolated-sensor rejection) is performed from the SOC Dashboard, not a script:
+isolate the sensor, send one valid reading, confirm HTTP 403, then restore.
