@@ -1,157 +1,174 @@
 # MediGuard AI
 
-MediGuard AI is an IoT-based medical storage monitoring and cybersecurity threat detection system designed to monitor sensitive medical environments using AI and real-time sensor analysis.
+**Secure IoT monitoring for medical cold storage, with machine-learning sensor
+anomaly detection and a tamper-evident audit log.**
 
-The system connects a real ESP32 sensor with a Flask web application to monitor temperature, humidity, environmental conditions, and cybersecurity threats through separate Doctor and SOC dashboards.
+An ESP32 node measures temperature and humidity and signs every reading with
+HMAC-SHA-256. A Flask backend rejects anything that is not authentic, fresh and
+well-formed, classifies the storage condition, checks the sensor's behaviour
+with a trained model, and shows the results on two role-separated dashboards:
+a **Doctor Dashboard** (environment only) and a **SOC Dashboard** (security
+events, live request log, residual risk matrix, isolate/restore). Every event is
+written to a SHA-256 hash chain whose newest entry is anchored in an
+HMAC-signed file.
 
----
-
-# Features
-
-- Real-time ESP32 sensor monitoring
-- Temperature and humidity analysis
-- Doctor dashboard for clinical monitoring
-- SOC dashboard for cybersecurity monitoring
-- AI-based anomaly detection
-- Cyber attack simulation
-- Dynamic vulnerability matrix
-- Sensor isolation and restoration
-- Event logging and monitoring
-- Machine learning decision support
+> Research prototype (proof of concept) accompanying the paper *"Secure
+> IoT-Based Medical Cold-Storage Monitoring with Machine-Learning-Based Sensor
+> Anomaly Detection and Tamper-Evident Auditing"*. It is not a certified
+> medical device.
 
 ---
 
-# Technologies Used
+## How it works
 
-- Python
-- Flask
-- HTML / CSS / JavaScript
-- ESP32
-- DHT11 Sensor
-- Scikit-learn
-- Joblib
-
----
-
-# AI Models
-
-The system uses three machine learning models:
-
-## 1. Condition Classification Model
-Predicts:
-- Normal
-- Warning
-- Critical
-
-## 2. Anomaly Detection Model
-Detects unusual or suspicious sensor behavior.
-
-## 3. Attack Detection Model
-Classifies:
-- Environmental Failure
-- Suspicious Behavior
-- Possible Cyber Attack
-
----
-
-# System Architecture
-
-- Sensor Layer
-- Communication Layer
-- Flask Backend
-- AI Analysis Layer
-- Doctor Dashboard
-- SOC Dashboard
-- Storage Layer
-
----
-
-# Project Structure
-
-```bash
-MediGuard-AI/
-│
-├── app.py
-├── train_model.py
-├── requirements.txt
-├── static/
-├── templates/
-├── data/
-├── logs.csv
-├── README.md
-└── docs/
+```
+ ESP32 + DS18B20 + DHT22                 Flask backend (app.py)                     Dashboards
+ ------------------------    HTTP POST   -------------------------------------     ----------------
+ read sensors every 2 s   ─────────────▶ 0. per-IP rate limit (20 req/s) → 429      Doctor: condition,
+ sign + send every 5 s       JSON +      1. JSON / fields / nonce format → 400        risk, action
+ HMAC-SHA-256 over           signature   2. known sensor ID              → 401
+ id|T|H|timestamp|nonce                  3. timestamp within ±60 s       → 401      SOC: request log,
+                                         4. constant-time HMAC check     → 401        risk matrix,
+                                         5. atomic nonce claim (replay)  → 401        isolate/restore
+                                         6. physical plausibility        → 400
+                                         7. sensor isolated by SOC?      → 403
+                                         ────────── accepted (200) ──────────
+                                         condition model + anomaly model
+                                         logs.csv + hash-chained secure_logs.db
+                                         + signed audit_anchor.json
 ```
 
+Attacks are stopped by the **deterministic checks** above. Machine learning is
+used only to classify the environment and to detect abnormal **sensor
+behaviour** (spikes, drift, stuck or noisy values); it is not a network
+intrusion detection system.
+
+## Results (from the paper)
+
+| Experiment | Result |
+|---|---|
+| 14 attack/robustness tests from a Kali laptop (local network) | all attacks rejected with the expected HTTP code, nothing accepted |
+| Concurrent replay (20 identical signed copies, 3 rounds) | exactly 1 accepted per round |
+| Flooding at 50 req/s | 235 / 500 requests rate-limited (HTTP 429), server responsive |
+| Audit-log tampering A1–A6 | A1–A5 detected; A6 (rolling back DB **and** anchor) not detected, a stated limitation |
+| Sensor-anomaly detection, known types | Random Forest F1 0.979 (ROC-AUC 0.996) vs. Isolation Forest F1 0.251 |
+| Unseen sensor (leave-one-sensor-out) | mean F1 0.947 ± 0.046 |
+| Withheld anomaly type | spikes/drift/impossible values still detected; stuck and noisy readings missed |
+| HMAC-SHA-256 on the ESP32 | 360 ± 8 µs per reading |
+
+Raw numbers: `evaluation_results/review_experiments.json`, `evaluation_results/audit_tamper_results.txt`.
+
 ---
 
-# Run the application
+## Repository layout
 
-```bash
+```
+app.py                     Flask backend: validation pipeline, dashboards, audit log
+train_model.py             trains condition_model.pkl and anomaly_model.pkl
+review_experiments.py      full ML evaluation for the paper (E1, E2, E3, metrics, curves)
+make_charts.py             paper figures from evaluation_results/review_experiments.json
+condition_model.pkl        trained models used by app.py
+anomaly_model.pkl, anomaly_feature_columns.pkl
+templates/, static/        dashboard HTML and CSS
+firmware/temphum_logger/   ESP32 Arduino sketch (+ secrets.example.h)
+attack_tests/              attack harness T1–T13 (run from Kali or any Linux machine)
+tools/make_secrets.py      generates .env secrets and dashboard password hashes
+tools/audit_tamper_test.py audit-log tampering experiments A0–A6 (works on copies)
+evaluation_results/        results used in the paper
+wokwi/                     Wokwi simulation diagram of the circuit
+.env.example               configuration template (copy to .env)
+```
+
+Runtime files created by the server (`logs.csv`, `secure_logs.db`,
+`audit_anchor.json`, `nonce_store.db`, `data/devices.csv`, …) are not in the
+repository.
+
+---
+
+## Setup
+
+Requirements: Python 3.10+, Arduino IDE 2 with the ESP32 board package
+(libraries: OneWire, DallasTemperature, DHT sensor library, Adafruit SSD1306,
+Adafruit GFX, RTClib).
+
+### 1. Backend (Windows PowerShell)
+
+```powershell
+git clone https://github.com/tarekshabrawy/MediGuard-AI.git
+cd MediGuard-AI
 python -m venv venv
-venv\Scripts\activate
+.\venv\Scripts\Activate.ps1
 pip install -r requirements.txt
-python app.py
+python tools/make_secrets.py        # prints the values for .env
+copy .env.example .env              # then paste the values into .env
+python app.py                       # http://<your-ip>:5000
 ```
 
-Open `http://127.0.0.1:5000`, then use the Doctor or SOC role from the login page.
+On Linux/macOS use `source venv/bin/activate` and `cp` instead of `copy`.
+If other devices cannot reach the server, allow Python / port 5000 in the
+firewall and set the Wi-Fi network to *Private*.
 
-## Local setup for secrets
+### 2. ESP32 node
 
-1. Copy `.env.example` to `.env`.
-2. Set `MEDIGUARD_HMAC_SECRET` to the same shared secret used by the ESP32 firmware.
-3. Set `MEDIGUARD_FLASK_SECRET_KEY` for Flask session security.
-4. Create `secrets.h` from `secrets.example.h` in the ESP32 firmware folder.
-5. Use the same HMAC secret in Flask and ESP32.
-6. Never commit `.env` or `secrets.h`.
-7. Never publish the real secret in a paper or public repository.
+1. Copy `firmware/temphum_logger/secrets.example.h` to `secrets.h` and fill in
+   your Wi-Fi name, password and the **same** `MEDIGUARD_HMAC_SECRET` as in `.env`.
+2. In `temphum_logger.ino`, set `SERVER_BASE_URL` to your PC's IP
+   (`ipconfig` → IPv4 address), e.g. `http://192.168.1.10:5000`.
+3. Upload. The Serial Monitor (115200 baud) should show `HTTP CODE: 200`.
 
-## Testing Notes
+| Part | Pin |
+|---|---|
+| DS18B20 (4.7 kΩ pull-up) | GPIO 13 |
+| DHT22 | GPIO 26 |
+| SSD1306 OLED + DS3231 RTC (I²C) | SDA 21, SCL 22 |
+| LEDs green / yellow / orange / red / blue | GPIO 16 / 17 / 18 / 19 / 23 |
 
-The sensor API accepts JSON at `POST /api/sensor_reading`. The HMAC message remains:
+### 3. Retrain the models (optional)
 
-```text
-sensor_id|temperature|humidity|timestamp|nonce
+Download `Preprocessed.zip` from
+[Zenodo record 15130001](https://zenodo.org/records/15130001), extract it to
+`data/zenodo_cold_storage/Preprocessed/`, then:
+
+```powershell
+python train_model.py          # retrains the models used by app.py
+python review_experiments.py   # paper evaluation (about 15 min)
+python make_charts.py          # figures in figures/
 ```
-
-Temperature and humidity must be formatted to two decimals in the HMAC message. The shared secret must be provided via `MEDIGUARD_HMAC_SECRET` in `.env` on the Flask side and `MEDIGUARD_HMAC_SECRET` in `secrets.h` on the ESP32 side.
-
-Example controlled local API security test script payload:
-
-```json
-{
-	"sensor_id": "ESP32_ROOM_1",
-	"temperature": 5.50,
-	"humidity": 50.00,
-	"timestamp": 1770000000,
-	"nonce": "unique-test-nonce",
-	"signature": "hexadecimal-hmac-sha256"
-}
-```
-
-Optional hardware fields are accepted but are not part of the HMAC yet: `hardware_profile`, `local_alert`, `rtc_status`, `sd_backup_status`, and `dht22_temperature`.
-
-Expected checks:
-
-- Valid authenticated reading: HTTP 200 and updated dashboard values.
-- Valid authenticated high temperature: environmental warning or critical cold-storage failure, not a cyber event.
-- Invalid HMAC, replay nonce, unknown sensor, or invalid timestamp: HTTP 401 and a cybersecurity event.
-- Malformed JSON or impossible sensor values: HTTP 400 and a cybersecurity event.
-- Open `/clinical` as Doctor, `/soc` as SOC, `/logs` for event history, and `/verify_logs` for hash-chain verification.
-- Capture evidence screenshots of a normal reading, environmental failure, rejected API request, SOC event state, and secure-log verification result. Use only actual results from the running system.
 
 ---
 
-# Future Improvements
+## Reproducing the security tests
 
-- HTTPS / MQTT over TLS
-- API authentication
-- Replay attack protection
-- Database integration
-- Real-world dataset collection
-- Advanced SOC analytics
+On the attacker machine (e.g. Kali Linux), from `attack_tests/`:
+
+```bash
+chmod +x setup_kali.sh run_tests.sh
+./setup_kali.sh                 # asks for the server IP and the HMAC secret
+./run_tests.sh local step       # T1–T13, pauses before each test; saves results_local.txt
+./run_tests.sh vpn <server-vpn-ip>
+```
+
+Audit-log tampering (on the server, after it has logged some readings):
+
+```powershell
+python tools/audit_tamper_test.py
+```
 
 ---
 
-# Author
+## Security notes and limitations
 
-Tarek Shabrawy
+- Readings travel over **HTTP without TLS**: they are authenticated, not encrypted.
+- One shared HMAC key is compiled into the firmware; per-device keys, secure boot
+  and flash encryption are future work.
+- Rate limiting is per source IP; a distributed flood is not mitigated.
+- The audit anchor is a local file; store it on a separate host or write-once
+  storage to stop an attacker who can roll back both files.
+- Anomalies used for training are synthetic; real sensor faults may differ.
+- Never commit `.env`, `secrets.h` or any generated login files.
+
+## Authors
+
+Tarek Wael El Shabrawy, Youssef Assem Abdelfatah, and Dr. Ammar Ibrahim
+(supervisor), Department of Computer Science, Arab Academy for Science,
+Technology and Maritime Transport, Cairo, Egypt.

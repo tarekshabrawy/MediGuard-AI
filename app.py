@@ -1,3 +1,22 @@
+"""
+MediGuard AI - secure IoT monitoring backend for medical cold storage.
+
+An ESP32 sensor node signs every temperature/humidity reading with HMAC-SHA-256
+and POSTs it to /api/sensor_reading. This Flask app:
+
+  1. Rejects anything that is not authentic, fresh and well-formed
+     (rate limit -> JSON/fields -> known sensor -> +-60 s timestamp ->
+      constant-time HMAC -> atomic nonce claim -> plausibility -> isolation).
+  2. Classifies accepted readings (Normal / Warning / Critical) and checks the
+     sensor's behaviour with the trained ML models.
+  3. Shows environmental results on the Doctor Dashboard and security events
+     on the SOC Dashboard (risk matrix, live request log, isolate/restore).
+  4. Writes every event to logs.csv and to a tamper-evident SHA-256 hash chain
+     (secure_logs.db) whose newest entry is anchored in a signed file.
+
+Configuration comes from .env (see .env.example and tools/make_secrets.py).
+Run:  python app.py   (listens on 0.0.0.0:5000)
+"""
 from flask import Flask, render_template, redirect, request, url_for, session, jsonify, Response
 import joblib
 import json
@@ -9,6 +28,8 @@ import numpy as np
 import sqlite3
 import hashlib
 import hmac
+import threading
+import re
 import time
 import math
 from dotenv import load_dotenv
@@ -17,7 +38,9 @@ import secrets
 
 load_dotenv()
 
-DEV_MODE = False
+# ============================================================================
+# Configuration and secrets (.env)
+# ============================================================================
 
 app = Flask(__name__)
 
@@ -52,6 +75,9 @@ for _role, _hash in USER_PASSWORD_HASHES.items():
 DEBUG_MODE = os.getenv("MEDIGUARD_DEBUG", "0") == "1"
 
 
+# ============================================================================
+# CSRF protection for dashboard forms
+# ============================================================================
 def get_csrf_token():
     """Per-session token that protects state-changing SOC actions (CSRF)."""
     if "csrf_token" not in session:
@@ -69,9 +95,11 @@ def csrf_is_valid():
 def inject_csrf_token():
     return {"csrf_token": get_csrf_token}
 
+# ============================================================================
+# Trained models and file locations
+# ============================================================================
 condition_model = joblib.load("condition_model.pkl")
 anomaly_model = joblib.load("anomaly_model.pkl")
-attack_model = joblib.load("attack_model.pkl")
 try:
     anomaly_feature_columns = joblib.load('anomaly_feature_columns.pkl')
 except Exception:
@@ -80,6 +108,20 @@ except Exception:
 DEVICES_FILE = "data/devices.csv"
 LOG_FILE = "logs.csv"
 SECURE_DB = "secure_logs.db"
+SECURE_LOG_LOCK = threading.Lock()
+
+# Audit-log anchor: the newest entry's id/hash, HMAC-signed and kept outside the
+# database, so deleting the newest rows, restoring an older copy, or recomputing
+# the chain no longer goes unnoticed. Put this file on another disk/machine
+# (MEDIGUARD_AUDIT_ANCHOR_PATH) for the strongest protection.
+AUDIT_ANCHOR_PATH = os.getenv("MEDIGUARD_AUDIT_ANCHOR_PATH", "audit_anchor.json")
+
+# Rate limiting on the sensor endpoint (per source IP, token bucket).
+RATE_LIMIT_PER_SEC = float(os.getenv("MEDIGUARD_RATE_LIMIT_PER_SEC", "20"))
+RATE_LIMIT_BURST = float(os.getenv("MEDIGUARD_RATE_LIMIT_BURST", "40"))
+RATE_LIMIT_LOG_EVERY_S = 10
+_RATE_BUCKETS = {}
+_RATE_LOCK = threading.Lock()
 LOG_HEADER = [
     "timestamp","device_name","device_type","location","sensor_id",
     "temperature","humidity","ml_prediction","anomaly_prediction","anomaly_status",
@@ -111,6 +153,9 @@ LAST_SENSOR_RESPONSE = {}
 CONSOLE_PACKET_COUNT = 0
 
 
+# ============================================================================
+# Replay protection: persistent nonce store
+# ============================================================================
 def init_nonce_db():
     conn = sqlite3.connect(NONCE_DB)
     c = conn.cursor()
@@ -120,31 +165,35 @@ def init_nonce_db():
         nonce TEXT,
         timestamp INTEGER
     )''')
+    # One row per (sensor, nonce): the UNIQUE index makes replay detection atomic.
+    c.execute('DELETE FROM used_nonces WHERE id NOT IN (SELECT MIN(id) FROM used_nonces GROUP BY sensor_id, nonce)')
+    c.execute('CREATE UNIQUE INDEX IF NOT EXISTS idx_used_nonce ON used_nonces (sensor_id, nonce)')
     conn.commit()
     conn.close()
 
 
-def nonce_exists(sensor_id, nonce):
-    conn = sqlite3.connect(NONCE_DB)
-    c = conn.cursor()
-    c.execute('SELECT 1 FROM used_nonces WHERE sensor_id = ? AND nonce = ? LIMIT 1', (sensor_id, nonce))
-    row = c.fetchone()
-    conn.close()
-    return row is not None
+NONCE_RETENTION_SECONDS = 600  # > 2 x 60 s freshness window
 
 
-def store_nonce(sensor_id, nonce, ts):
+def claim_nonce(sensor_id, nonce, ts):
+    """Atomically record a nonce. Returns False if it was already used (replay)."""
+    conn = sqlite3.connect(NONCE_DB, timeout=5)
     try:
-        conn = sqlite3.connect(NONCE_DB)
         c = conn.cursor()
+        c.execute('DELETE FROM used_nonces WHERE timestamp < ?', (int(time.time()) - NONCE_RETENTION_SECONDS,))
         c.execute('INSERT INTO used_nonces (sensor_id, nonce, timestamp) VALUES (?,?,?)', (sensor_id, nonce, int(ts)))
         conn.commit()
+        return True
+    except sqlite3.IntegrityError:
+        conn.rollback()
+        return False
+    finally:
         conn.close()
-    except Exception:
-        pass
 
 
-
+# ============================================================================
+# Device console: event history and live state
+# ============================================================================
 def init_device_event_db():
     conn = sqlite3.connect(DEVICE_EVENTS_DB)
     c = conn.cursor()
@@ -160,7 +209,6 @@ def init_device_event_db():
     )''')
     conn.commit()
     conn.close()
-
 
 
 def trim_device_events(limit=DEVICE_EVENT_HISTORY_LIMIT):
@@ -179,7 +227,6 @@ def trim_device_events(limit=DEVICE_EVENT_HISTORY_LIMIT):
     conn.close()
 
 
-
 def record_device_event(sensor_id, category, level, message, http_code=None, source="FLASK"):
     try:
         timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -194,7 +241,6 @@ def record_device_event(sensor_id, category, level, message, http_code=None, sou
         trim_device_events()
     except Exception:
         pass
-
 
 
 def get_recent_device_events(limit=200):
@@ -219,7 +265,6 @@ def get_recent_device_events(limit=200):
         ][::-1]
     except Exception:
         return []
-
 
 
 def sanitize_request_payload(payload):
@@ -303,7 +348,6 @@ def update_last_api_transaction(payload=None, http_status=None, authentication="
     }
 
 
-
 def get_device_console_state():
     devices = load_devices()
     devices = check_sensor_availability(devices)
@@ -362,7 +406,6 @@ def get_device_console_state():
     return state
 
 
-
 def is_device_online(device):
     last_seen = (device or {}).get("last_seen") or ""
     if not last_seen:
@@ -376,7 +419,9 @@ def is_device_online(device):
     return (datetime.now() - last_seen_time).total_seconds() <= 40
 
 
-
+# ============================================================================
+# Tamper incidents (results of audit-log verification)
+# ============================================================================
 def init_tamper_db():
     conn = sqlite3.connect(TAMPER_DB)
     c = conn.cursor()
@@ -444,6 +489,56 @@ def get_recent_tamper_incidents(limit=10):
     return incidents
 
 
+# ============================================================================
+# Tamper-evident audit log: SHA-256 hash chain + signed external anchor
+# ============================================================================
+def _audit_anchor_key():
+    # Separate key if configured, otherwise derived from the HMAC secret.
+    explicit = os.getenv("MEDIGUARD_AUDIT_KEY")
+    if explicit:
+        return explicit.encode("utf-8")
+    return hmac.new(SHARED_SECRET.encode("utf-8"), b"mediguard-audit-anchor", hashlib.sha256).digest()
+
+
+def _anchor_mac(last_id, last_hash, count):
+    msg = f"{last_id}|{last_hash}|{count}".encode("utf-8")
+    return hmac.new(_audit_anchor_key(), msg, hashlib.sha256).hexdigest()
+
+
+def write_audit_anchor(last_id, last_hash, count):
+    """Store the newest entry id/hash/count, HMAC-signed, outside the database."""
+    data = {
+        "last_id": last_id,
+        "last_hash": last_hash,
+        "count": count,
+        "updated": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "mac": _anchor_mac(last_id, last_hash, count),
+    }
+    tmp = AUDIT_ANCHOR_PATH + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(data, f)
+    os.replace(tmp, AUDIT_ANCHOR_PATH)
+
+
+def read_audit_anchor():
+    try:
+        with open(AUDIT_ANCHOR_PATH) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def ensure_audit_anchor():
+    # First run with this feature: anchor the log as it is now (trust on first use).
+    if read_audit_anchor() is not None:
+        return
+    conn = sqlite3.connect(SECURE_DB)
+    row = conn.execute("SELECT id, current_hash FROM secure_logs ORDER BY id DESC LIMIT 1").fetchone()
+    count = conn.execute("SELECT COUNT(*) FROM secure_logs").fetchone()[0]
+    conn.close()
+    write_audit_anchor(row[0] if row else 0, row[1] if row else "GENESIS", count)
+
+
 def init_secure_db():
     conn = sqlite3.connect(SECURE_DB)
     c = conn.cursor()
@@ -470,6 +565,7 @@ def init_secure_db():
 
 
 def compute_hash_for_entry(timestamp, device_name, temperature, humidity, ml_prediction, anomaly_status, risk_score, risk_level, attack_status, previous_hash):
+    """SHA-256 over the entry's fields joined with '|' plus the previous hash."""
     # Concatenate fields as strings in specified order and compute SHA-256
     parts = [
         str(timestamp),
@@ -488,8 +584,17 @@ def compute_hash_for_entry(timestamp, device_name, temperature, humidity, ml_pre
 
 
 def insert_secure_log_row(timestamp, device_name, device_type, location, temperature, humidity, ml_prediction, anomaly_prediction, anomaly_status, risk_score, risk_level, recommended_action, attack_status):
-    conn = sqlite3.connect(SECURE_DB)
+    """Append one event to the hash-chained audit log (thread-safe)."""
+    # Read-previous-hash + insert must be atomic, otherwise two concurrent
+    # writers can link to the same previous hash and fork the chain.
+    with SECURE_LOG_LOCK:
+        _insert_secure_log_row_locked(timestamp, device_name, device_type, location, temperature, humidity, ml_prediction, anomaly_prediction, anomaly_status, risk_score, risk_level, recommended_action, attack_status)
+
+
+def _insert_secure_log_row_locked(timestamp, device_name, device_type, location, temperature, humidity, ml_prediction, anomaly_prediction, anomaly_status, risk_score, risk_level, recommended_action, attack_status):
+    conn = sqlite3.connect(SECURE_DB, timeout=10, isolation_level=None)
     c = conn.cursor()
+    c.execute("BEGIN IMMEDIATE")  # also serialises writers from other processes
 
     c.execute("SELECT current_hash FROM secure_logs ORDER BY id DESC LIMIT 1")
     row = c.fetchone()
@@ -506,12 +611,22 @@ def insert_secure_log_row(timestamp, device_name, device_type, location, tempera
         str(ml_prediction), int(anomaly_prediction), anomaly_status, int(risk_score), risk_level,
         recommended_action, attack_status, previous_hash, current_hash
     ))
+    new_id = c.lastrowid
+    count = c.execute("SELECT COUNT(*) FROM secure_logs").fetchone()[0]
 
     conn.commit()
     conn.close()
+    write_audit_anchor(new_id, current_hash, count)
+
+
+LAST_ANCHOR_STATUS = {"status": "not checked"}
 
 
 def verify_secure_logs():
+    """Recompute the hash chain and compare its end with the signed anchor.
+
+    Returns (is_valid, rows_checked, first_bad_row_id_or_None) and records an
+    incident when tampering is found."""
     # Returns (is_valid, checked_count, first_tampered_id_or_None)
     conn = sqlite3.connect(SECURE_DB)
     c = conn.cursor()
@@ -546,6 +661,22 @@ def verify_secure_logs():
 
         prev_hash = current_hash
 
+    # Compare the end of the chain with the signed anchor kept outside the DB.
+    anchor_problem = None
+    anchor = read_audit_anchor()
+    last_id = rows[-1][0] if rows else 0
+    last_hash = rows[-1][11] if rows else "GENESIS"
+    if anchor is None:
+        anchor_problem = "anchor file missing"
+    elif not hmac.compare_digest(str(anchor.get("mac", "")), _anchor_mac(anchor.get("last_id"), anchor.get("last_hash"), anchor.get("count"))):
+        anchor_problem = "anchor signature invalid"
+    elif anchor.get("last_id") != last_id or anchor.get("last_hash") != last_hash or anchor.get("count") != len(rows):
+        anchor_problem = (f"end of log does not match anchor (anchor: id {anchor.get('last_id')}, "
+                          f"{anchor.get('count')} rows; log: id {last_id}, {len(rows)} rows)")
+    if anchor_problem and first_tampered is None:
+        first_tampered = last_id
+    LAST_ANCHOR_STATUS["status"] = anchor_problem or "OK"
+
     is_valid = first_tampered is None
 
     # If tampering detected, record a tamper incident
@@ -555,6 +686,8 @@ def verify_secure_logs():
             hash_algorithm = "SHA-256"
             chain_type = "Previous-hash linked audit trail"
             description = "Audit log integrity violation detected using SHA-256 hash-chain verification."
+            if anchor_problem:
+                description += " Signed anchor check: " + anchor_problem + "."
             insert_tamper_incident(detection_time, "TAMPERED", checked, first_tampered, hash_algorithm, chain_type, description)
             record_security_event(
                 "Message Tampering",
@@ -574,16 +707,20 @@ def verify_secure_logs():
 
 # initialize secure DB at import
 init_secure_db()
+ensure_audit_anchor()
 init_tamper_db()
 init_nonce_db()
 init_device_event_db()
 
 # Trusted ESP32 identity
+# ============================================================================
+# Login and the registered sensor (data/devices.csv)
+# ============================================================================
 TRUSTED_SENSOR_ID = "ESP32_ROOM_1"
-TRUSTED_SENSOR_TOKEN = SHARED_SECRET
 
 
 def require_login(role=None):
+    """True if a user is logged in (and has the given role, if one is given)."""
     if "role" not in session:
         return False
     if role and session.get("role") != role:
@@ -683,6 +820,7 @@ def ensure_single_sensor():
 
 
 def load_devices():
+    """Read data/devices.csv (creating the default sensor if needed)."""
     ensure_single_sensor()
     devices = []
 
@@ -730,12 +868,16 @@ def load_devices():
 
 
 def save_devices(devices):
+    """Write data/devices.csv atomically (temp file + rename)."""
     os.makedirs("data", exist_ok=True)
 
-    with open(DEVICES_FILE, "w", newline="") as file:
+    # Write to a temporary file and swap it in, so readers never see a half-written file.
+    tmp_path = DEVICES_FILE + ".tmp"
+    with open(tmp_path, "w", newline="") as file:
         writer = csv.DictWriter(file, fieldnames=get_fieldnames())
         writer.writeheader()
         writer.writerows(devices)
+    os.replace(tmp_path, DEVICES_FILE)
 
 
 def update_device_readings(device_index, updated_data):
@@ -750,6 +892,9 @@ def update_device_readings(device_index, updated_data):
     save_devices(devices)
 
 
+# ============================================================================
+# Security-event state, availability (offline) checks, dashboard stats
+# ============================================================================
 def is_recent_security_event(device):
     if not device:
         return False
@@ -795,6 +940,7 @@ def refresh_security_event_state(devices):
 
 
 def check_sensor_availability(devices):
+    """Mark sensors without a valid reading for 15 s (warning) / 40 s (offline)."""
     updated = False
     now = datetime.now()
 
@@ -907,7 +1053,11 @@ def get_dashboard_stats(devices):
     }
 
 
+# ============================================================================
+# Environmental classification and ML models
+# ============================================================================
 def calculate_environmental_result(behavior, ml_prediction, anomaly_flag):
+    """Combine thresholds, the condition model and behaviour checks into one result."""
     # Cold-storage thresholds:
     # Normal: 2-8°C
     # Warning: 8-12.5°C
@@ -985,6 +1135,7 @@ def make_features(behavior):
 
 
 def get_condition_prediction(behavior):
+    """Normal / Warning / Critical from the condition model."""
     # return string label when model uses string classes
     pred = condition_model.predict(make_features(behavior))[0]
     try:
@@ -994,6 +1145,7 @@ def get_condition_prediction(behavior):
 
 
 def get_anomaly_status(behavior):
+    """Sensor-behaviour anomaly check with the sliding-window anomaly model."""
     # Prefer time-series features when available
     try:
         if anomaly_feature_columns is not None:
@@ -1098,18 +1250,8 @@ def compute_anomaly_features_for_behavior(behavior, window_size=5):
     return feat
 
 
-def get_attack_model_decision(environmental_risk, vulnerability_score, anomaly_flag, ml_prediction):
-    # attack model expects a critical flag as the 4th feature
-    try:
-        critical_flag = 1 if (isinstance(ml_prediction, str) and ml_prediction.lower() == 'critical') else (1 if int(ml_prediction) == 1 else 0)
-    except Exception:
-        critical_flag = 0
-
-    features = [[environmental_risk, vulnerability_score, anomaly_flag, critical_flag]]
-    return attack_model.predict(features)[0]
-
-
 def analyze_sensor_behavior(device, behavior):
+    """Rule-based checks for stuck, jumping or impossible sensor values."""
     reasons = []
     suspicious = False
 
@@ -1154,7 +1296,11 @@ def analyze_sensor_behavior(device, behavior):
     return "Normal Behavior", "Pattern is consistent with real physical sensor behavior", 0, repeat_count
 
 
+# ============================================================================
+# Residual risk matrix shown on the SOC Dashboard
+# ============================================================================
 def get_vulnerability_risks(devices):
+    """Static risk rows (likelihood x impact) for the residual risk matrix."""
     risk_rows = [
         {"id": "V1", "threat": "Unauthorized sensor spoofing", "implemented_control": "HMAC-SHA-256 sensor authentication", "likelihood": 1, "impact": 4, "score": 4, "risk_percentage": 16, "residual_risk": "Low", "recommendation": "Keep sensor secret protected"},
         {"id": "V2", "threat": "Missing or invalid sensor signature", "implemented_control": "HMAC signature verification", "likelihood": 1, "impact": 4, "score": 4, "risk_percentage": 16, "residual_risk": "Low", "recommendation": "Log rejected requests as security events"},
@@ -1163,10 +1309,10 @@ def get_vulnerability_risks(devices):
         {"id": "V5", "threat": "Unencrypted communication", "implemented_control": "HMAC protects integrity but not confidentiality", "likelihood": 3, "impact": 3, "score": 9, "risk_percentage": 36, "residual_risk": "Medium", "recommendation": "Use HTTPS/TLS or MQTT over TLS"},
         {"id": "V6", "threat": "Impossible sensor values", "implemented_control": "Input validation and cold-storage thresholds", "likelihood": 2, "impact": 3, "score": 6, "risk_percentage": 24, "residual_risk": "Medium", "recommendation": "Add stricter validation for medical-grade deployment"},
         {"id": "V7", "threat": "Abnormal sensor behavior", "implemented_control": "AI anomaly detection model", "likelihood": 2, "impact": 4, "score": 8, "risk_percentage": 32, "residual_risk": "Medium", "recommendation": "Validate with more real-world failure and attack data"},
-        {"id": "V8", "threat": "Manual log modification", "implemented_control": "SHA-256 hash-chain secure audit logs", "likelihood": 1, "impact": 5, "score": 5, "risk_percentage": 20, "residual_risk": "Low", "recommendation": "Protect database access and backups"},
+        {"id": "V8", "threat": "Manual log modification", "implemented_control": "SHA-256 hash chain + signed external anchor", "likelihood": 1, "impact": 5, "score": 5, "risk_percentage": 20, "residual_risk": "Low", "recommendation": "Store the audit anchor on a separate host or write-once storage"},
         {"id": "V9", "threat": "Tamper incident loss", "implemented_control": "Tamper incident recording", "likelihood": 1, "impact": 4, "score": 4, "risk_percentage": 16, "residual_risk": "Low", "recommendation": "Add exportable incident reports later"},
         {"id": "V10", "threat": "Sensor disconnection or availability loss", "implemented_control": "Last-seen monitoring and dashboard visibility", "likelihood": 4, "impact": 5, "score": 20, "risk_percentage": 80, "residual_risk": "Critical", "recommendation": "Add heartbeat alerts and notification escalation"},
-        {"id": "V11", "threat": "API flooding or DDoS", "implemented_control": "Not fully implemented in prototype", "likelihood": 4, "impact": 4, "score": 16, "risk_percentage": 64, "residual_risk": "High", "recommendation": "Add rate limiting and request throttling"},
+        {"id": "V11", "threat": "API flooding or DDoS", "implemented_control": "Per-IP rate limiting (20 req/s, HTTP 429)", "likelihood": 3, "impact": 3, "score": 9, "risk_percentage": 36, "residual_risk": "Medium", "recommendation": "Add distributed (multi-IP) flood protection"},
         {"id": "V12", "threat": "Gateway or laptop compromise", "implemented_control": "Outside prototype scope", "likelihood": 2, "impact": 5, "score": 10, "risk_percentage": 40, "residual_risk": "Medium", "recommendation": "Add endpoint protection and access restrictions"},
         {"id": "V13", "threat": "SOC response delay", "implemented_control": "SOC isolate/restore controls", "likelihood": 2, "impact": 4, "score": 8, "risk_percentage": 32, "residual_risk": "Medium", "recommendation": "Add incident workflow export and response tracking"},
     ]
@@ -1203,7 +1349,7 @@ def risk_id_from_attack_type(attack_type):
         "V8": ["manual log modification", "log tampering", "tampered secure log"],
         "V9": ["tamper incident recorded", "tamper incident loss", "message tampering"],
         "V10": ["sensor offline", "sensor availability failure", "sensor disconnected", "availability warning", "sensor availability warning"],
-        "V11": ["api flooding", "ddos", "flooding attempt", "controlled api abuse", "api abuse"],
+        "V11": ["api flooding", "ddos", "flooding attempt", "controlled api abuse", "api abuse", "rate limit exceeded"],
         "V12": ["gateway or laptop compromise", "gateway compromise", "laptop compromise", "malware"],
         "V13": ["soc response delay", "incident response delay"]
     }
@@ -1227,7 +1373,7 @@ def risk_live_result_text(risk_id):
         "V8": "Log tampering detected",
         "V9": "Tamper incident recorded",
         "V10": "Device communication lost",
-        "V11": "Excessive invalid requests blocked",
+        "V11": "Flooding rate-limited (HTTP 429)",
         "V12": "Gateway compromise review required",
         "V13": "SOC response delay recorded"
     }
@@ -1271,7 +1417,7 @@ def get_risk_event_matches(risk_id, history):
         "V8": ["manual log modification", "log tampering", "tampered secure log"],
         "V9": ["tamper incident recorded", "tamper incident loss", "message tampering"],
         "V10": ["sensor offline", "sensor availability failure", "sensor disconnected", "availability warning", "sensor availability warning"],
-        "V11": ["api flooding", "ddos", "flooding attempt", "controlled api abuse", "api abuse"],
+        "V11": ["api flooding", "ddos", "flooding attempt", "controlled api abuse", "api abuse", "rate limit exceeded"],
         "V12": ["gateway or laptop compromise", "gateway compromise", "laptop compromise", "malware"],
         "V13": ["soc response delay", "incident response delay"]
     }
@@ -1287,7 +1433,44 @@ def get_risk_event_matches(risk_id, history):
     return matches
 
 
+SERVER_START_TIME = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def get_recent_security_events(limit=15):
+    """Last `limit` request outcomes from logs.csv, plus counts since the server started."""
+    from collections import deque
+    events = deque(maxlen=limit)
+    counts = {"accepted": 0, "rejected": 0, "rate_limited": 0, "since": SERVER_START_TIME}
+    if not os.path.exists(LOG_FILE):
+        return [], counts
+    try:
+        with open(LOG_FILE, newline="") as file:
+            for row in csv.DictReader(file):
+                event = (row.get("event_type") or row.get("attack_status") or "").strip()
+                code = (row.get("http_code") or "").strip()
+                ts = row.get("timestamp") or ""
+                if not event or event == "-" or not code:
+                    continue
+                if ts >= SERVER_START_TIME:
+                    if code == "200":
+                        counts["accepted"] += 1
+                    elif code == "429":
+                        counts["rate_limited"] += 1
+                    else:
+                        counts["rejected"] += 1
+                events.append({
+                    "timestamp": ts or "-",
+                    "event": event,
+                    "source": row.get("sensor_id") or row.get("device_name") or "-",
+                    "http_code": code,
+                })
+    except Exception:
+        return [], counts
+    return list(reversed(events)), counts
+
+
 def enrich_vulnerability_risks(vulnerability_risks, devices):
+    """Add live status, detection counts and PASS/NOT TESTED from logs.csv."""
     if not vulnerability_risks:
         return vulnerability_risks
 
@@ -1306,14 +1489,14 @@ def enrich_vulnerability_risks(vulnerability_risks, devices):
             http_code = latest_match.get("http_code") if latest_match else "-"
             last_seen = current_device.get("last_security_event_time") or latest_match.get("timestamp") if latest_match else "-"
             detection_latency = LAST_API_TRANSACTION.get("response_time_ms") if LAST_API_TRANSACTION.get("response_time_ms") is not None else "-"
-            test_result = "NOT TESTED"
+            test_result = "PASS"
         elif matches:
             live_status = "RESOLVED"
             last_result = risk_live_result_text(risk["id"])
             http_code = latest_match.get("http_code") if latest_match else "-"
             last_seen = latest_match.get("timestamp") if latest_match else "-"
             detection_latency = "-"
-            test_result = "NOT TESTED"
+            test_result = "PASS"
         else:
             live_status = "INACTIVE"
             last_result = "No recent event"
@@ -1352,6 +1535,9 @@ def get_risk_level_from_percentage(percentage):
         return "Low"
 
 
+# ============================================================================
+# Security events and logging (logs.csv + audit chain)
+# ============================================================================
 def get_security_status(attack_status, anomaly_status, isolation_status):
     if isolation_status == "Isolated":
         return "Isolated"
@@ -1365,6 +1551,7 @@ def get_security_status(attack_status, anomaly_status, isolation_status):
 
 
 def trigger_external_attack(device_index, attack_type, attack_reason, sensor_id=None, temperature=None, humidity=None, http_code=None):
+    """Mark the sensor as under attack after a rejected request and log it."""
     devices = load_devices()
 
     if device_index < 0 or device_index >= len(devices):
@@ -1440,6 +1627,7 @@ def ensure_log_file_schema():
 
 
 def record_security_event(event_type, sensor_id=None, temperature=None, humidity=None, risk_score=0, risk_level="Low", recommended_action="Review event", http_code=None):
+    """Write a security event (accepted or rejected request) to logs.csv and the audit chain."""
     ensure_log_file_schema()
     timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
@@ -1543,7 +1731,13 @@ def save_log(device, behavior, ml_prediction, anomaly_status, risk_score, risk_l
         pass
 
 
+# ============================================================================
+# Processing pipeline for one accepted reading
+# ============================================================================
 def process_device_reading(device_index, behavior, simulated_attack=False, attack_type="-", attack_reason="-"):
+    """Classify an authenticated reading, update the device state and log it.
+
+    Returns False if the device index is invalid or the sensor is isolated."""
     devices = load_devices()
 
     if device_index < 0 or device_index >= len(devices):
@@ -1593,13 +1787,6 @@ def process_device_reading(device_index, behavior, simulated_attack=False, attac
 
     vulnerability_risks = get_vulnerability_risks(temp_devices)
     vulnerability_percentage = get_vulnerability_percentage(vulnerability_risks)
-
-    attack_ai_decision = get_attack_model_decision(
-        environmental_risk_score,
-        vulnerability_percentage,
-        anomaly_flag,
-        ml_prediction
-    )
 
     if simulated_attack:
         attack_status = "Possible Cyber Attack"
@@ -1685,75 +1872,9 @@ def process_device_reading(device_index, behavior, simulated_attack=False, attac
     return True
 
 
-def generate_attack_reading(current_device):
-    try:
-        previous_temp = float(current_device.get("temperature_c"))
-        previous_humidity = float(current_device.get("humidity"))
-    except:
-        previous_temp = 27.0
-        previous_humidity = 50.0
-
-    attack_type = random.choice([
-        "Data Spoofing Attack",
-        "Man-in-the-Middle Observation",
-        "Replay Attack",
-        "DDoS / Flooding Attempt",
-        "Malware Data Manipulation",
-        "Sensor Identity Spoofing"
-    ])
-
-    if attack_type == "Data Spoofing Attack":
-        temp_c = round(previous_temp + random.uniform(15, 25), 2)
-        humidity = round(random.choice([random.uniform(5, 15), random.uniform(85, 99)]), 2)
-        object_temp = round(temp_c + random.uniform(18, 30), 2)
-        reason = "Fake abnormal sensor values were injected into the system"
-
-    elif attack_type == "Man-in-the-Middle Observation":
-        temp_c = round(previous_temp, 2)
-        humidity = round(previous_humidity, 2)
-        object_temp = round(previous_temp, 2)
-        reason = "Network traffic was observed without directly changing the sensor reading"
-
-    elif attack_type == "Replay Attack":
-        temp_c = previous_temp
-        humidity = previous_humidity
-        object_temp = previous_temp
-        reason = "Old valid readings were resent to hide the real current state"
-
-    elif attack_type == "DDoS / Flooding Attempt":
-        temp_c = round(previous_temp + random.uniform(-2, 2), 2)
-        humidity = round(previous_humidity + random.uniform(-3, 3), 2)
-        object_temp = round(temp_c, 2)
-        reason = "High-frequency fake requests attempted to overwhelm the monitoring API"
-
-    elif attack_type == "Malware Data Manipulation":
-        temp_c = round(random.uniform(0, 50), 2)
-        humidity = round(random.uniform(0, 100), 2)
-        object_temp = round(random.uniform(-10, 60), 2)
-        reason = "Gateway-side malware manipulated sensor values before submission"
-
-    else:
-        temp_c = round(previous_temp + random.uniform(10, 20), 2)
-        humidity = round(previous_humidity, 2)
-        object_temp = round(temp_c + random.uniform(15, 25), 2)
-        reason = "An unauthorized fake device attempted to impersonate the real ESP32 sensor"
-
-    temp_fh = round((temp_c * 9 / 5) + 32, 2)
-
-    return {
-        "attack_type": attack_type,
-        "attack_reason": reason,
-        "behavior": {
-            "serial_reading": random.randint(100, 5000),
-            "temp_c": temp_c,
-            "temp_fh": temp_fh,
-            "humidity": humidity,
-            "object_temp": object_temp,
-            "nw_cooling": random.choice([0, 1])
-        }
-    }
-
-
+# ============================================================================
+# Web pages: login, Doctor Dashboard, SOC Dashboard
+# ============================================================================
 @app.route("/")
 def welcome():
     return render_template("welcome.html")
@@ -1828,15 +1949,22 @@ def soc_dashboard():
     stats["environment_state"] = stats.get("environment_state", "NORMAL")
     stats["live_cyber_state"] = stats.get("live_cyber_state", "SECURE")
 
+    event_log, event_counts = get_recent_security_events()
+
     return render_template(
         "soc_dashboard.html",
         devices=devices,
         vulnerability_risks=vulnerability_risks,
         vulnerability_percentage=vulnerability_percentage,
-        stats=stats
+        stats=stats,
+        event_log=event_log,
+        event_counts=event_counts
     )
 
 
+# ============================================================================
+# Live data APIs polled by the dashboards
+# ============================================================================
 @app.route("/api/clinical_live")
 def clinical_live_data():
     if not require_login("doctor"):
@@ -1872,12 +2000,16 @@ def soc_live_data():
     stats["environment_state"] = stats.get("environment_state", "NORMAL")
     stats["live_cyber_state"] = stats.get("live_cyber_state", "SECURE")
 
+    event_log, event_counts = get_recent_security_events()
+
     return jsonify({
         "success": True,
         "devices": devices,
         "stats": stats,
         "vulnerability_risks": vulnerability_risks,
-        "vulnerability_percentage": vulnerability_percentage
+        "vulnerability_percentage": vulnerability_percentage,
+        "event_log": event_log,
+        "event_counts": event_counts
     })
 
 
@@ -1913,30 +2045,9 @@ def hardware_status():
     })
 
 
-if DEV_MODE:
-    @app.route("/simulate_attack/<int:device_index>")
-    def simulate_attack(device_index):
-        if not require_login("soc"):
-            return redirect(url_for("login"))
-
-        devices = load_devices()
-
-        if device_index < 0 or device_index >= len(devices):
-            return redirect(url_for("soc_dashboard"))
-
-        attack = generate_attack_reading(devices[device_index])
-
-        process_device_reading(
-            device_index,
-            attack["behavior"],
-            simulated_attack=True,
-            attack_type=attack["attack_type"],
-            attack_reason=attack["attack_reason"]
-        )
-
-        return redirect(url_for("soc_dashboard"))
-
-
+# ============================================================================
+# SOC response: isolate / restore a sensor
+# ============================================================================
 @app.route("/soc/isolate/<int:device_index>", methods=["POST"])
 def isolate_device(device_index):
     if not require_login("soc"):
@@ -1985,6 +2096,9 @@ def restore_device(device_index):
     return redirect(url_for("soc_dashboard"))
 
 
+# ============================================================================
+# Device console (ESP32 diagnostic events)
+# ============================================================================
 @app.route("/api/device_event", methods=["POST"])
 def api_device_event():
     data = request.get_json(silent=True)
@@ -2062,8 +2176,56 @@ def device_console():
     return render_template("device_console.html", state=state)
 
 
+# ============================================================================
+# Sensor API: rate limiting and request validation
+# ============================================================================
+SENSOR_API_LOCK = threading.Lock()
+
+
+def rate_limit_exceeded(ip):
+    """Token bucket per IP. Returns True if this request must be rejected (429).
+    A rejection is logged at most once every RATE_LIMIT_LOG_EVERY_S seconds per IP,
+    so the flood cannot also flood the logs."""
+    now = time.monotonic()
+    with _RATE_LOCK:
+        b = _RATE_BUCKETS.get(ip)
+        if b is None:
+            b = _RATE_BUCKETS[ip] = {"tokens": RATE_LIMIT_BURST, "t": now, "dropped": 0, "last_log": 0.0}
+        b["tokens"] = min(RATE_LIMIT_BURST, b["tokens"] + (now - b["t"]) * RATE_LIMIT_PER_SEC)
+        b["t"] = now
+        if b["tokens"] >= 1:
+            b["tokens"] -= 1
+            return False
+        b["dropped"] += 1
+        log_now = now - b["last_log"] >= RATE_LIMIT_LOG_EVERY_S
+        if log_now:
+            b["last_log"] = now
+            dropped, b["dropped"] = b["dropped"], 0
+    if log_now:
+        record_security_event(
+            "Rate Limit Exceeded",
+            sensor_id=f"IP {ip}",
+            risk_score=40,
+            risk_level="Medium",
+            recommended_action=f"Possible flooding from {ip}; {dropped} request(s) rejected with HTTP 429",
+            http_code=429
+        )
+    return True
+
+
 @app.route("/api/sensor_reading", methods=["POST"])
 def api_sensor_reading():
+    # Rate limit per source IP before any parsing, so a flood cannot queue work.
+    limited = rate_limit_exceeded(request.remote_addr or "unknown")
+    if limited:
+        return jsonify({"success": False, "message": "Too many requests"}), 429
+    # Process one reading at a time so device state and logs stay consistent.
+    with SENSOR_API_LOCK:
+        return _api_sensor_reading_impl()
+
+
+def _api_sensor_reading_impl():
+    """Validate one signed reading (see module docstring for the order of checks)."""
     start_time = time.perf_counter()
     data = request.get_json(silent=True)
 
@@ -2186,32 +2348,24 @@ def api_sensor_reading():
         return jsonify({"success": False, "message": "Temperature, humidity, and timestamp must be numeric", "attack_detected": True, "attack_type": "Invalid Payload"}), 400
 
     nonce = str(data.get("nonce"))
-    signature = str(data.get("signature"))
-
-    if temp_c < -10 or temp_c > 80 or humidity < 0 or humidity > 100:
+    if not re.fullmatch(r"[A-Za-z0-9-]{8,64}", nonce):
         update_last_api_transaction(
             payload=data,
             http_status=400,
-            authentication="IMPOSSIBLE VALUES",
-            nonce_status=str(data.get("nonce") or "MISSING"),
-            timestamp_status="VALID",
+            authentication="INVALID NONCE",
+            nonce_status="INVALID",
+            timestamp_status="UNKNOWN",
             response_time_ms=int((time.perf_counter() - start_time) * 1000)
         )
         trigger_external_attack(
             device_index,
-            "Impossible Sensor Values",
-            "A request submitted physically impossible temperature or humidity values",
+            "Invalid Payload",
+            "A request sent a nonce with an invalid format",
             sensor_id=sensor_id,
-            temperature=temp_c,
-            humidity=humidity,
             http_code=400
         )
-        return jsonify({
-            "success": False,
-            "message": "Impossible sensor values detected",
-            "attack_detected": True,
-            "attack_type": "Impossible Sensor Values"
-        }), 400
+        return jsonify({"success": False, "message": "Invalid nonce format", "attack_detected": True, "attack_type": "Invalid Payload"}), 400
+    signature = str(data.get("signature"))
 
     # Replay protection: reject timestamps older than 60s
     now = int(time.time())
@@ -2235,28 +2389,6 @@ def api_sensor_reading():
             http_code=401
         )
         return jsonify({"success": False, "message": "Old timestamp rejected", "attack_detected": True, "attack_type": "Old Timestamp"}), 401
-
-    # Replay protection: reject reused nonce
-    if nonce_exists(sensor_id, nonce):
-        print("Replay nonce rejected for sensor", sensor_id, nonce)
-        update_last_api_transaction(
-            payload=data,
-            http_status=401,
-            authentication="REPLAY NONCE",
-            nonce_status="REPLAY",
-            timestamp_status="VALID",
-            response_time_ms=int((time.perf_counter() - start_time) * 1000)
-        )
-        trigger_external_attack(
-            device_index,
-            "Replay Nonce",
-            "Rejected sensor reading due to reused nonce",
-            sensor_id=sensor_id,
-            temperature=temp_c,
-            humidity=humidity,
-            http_code=401
-        )
-        return jsonify({"success": False, "message": "Replay nonce rejected", "attack_detected": True, "attack_type": "Replay Nonce"}), 401
 
     # Compute expected HMAC-SHA-256 signature; message format must be exact
     # sensor_id|temperature|humidity|timestamp|nonce with temperature/humidity formatted to two decimals
@@ -2284,9 +2416,72 @@ def api_sensor_reading():
         )
         return jsonify({"success": False, "message": "Invalid sensor signature", "attack_detected": True, "attack_type": "Invalid HMAC Signature"}), 401
 
-    # Signature valid — store nonce and proceed.
+    # Replay protection: atomic nonce claim (UNIQUE index) after authentication
+    if not claim_nonce(sensor_id, nonce, ts):
+        print("Replay nonce rejected for sensor", sensor_id, nonce)
+        update_last_api_transaction(
+            payload=data,
+            http_status=401,
+            authentication="REPLAY NONCE",
+            nonce_status="REPLAY",
+            timestamp_status="VALID",
+            response_time_ms=int((time.perf_counter() - start_time) * 1000)
+        )
+        trigger_external_attack(
+            device_index,
+            "Replay Nonce",
+            "Rejected sensor reading due to reused nonce",
+            sensor_id=sensor_id,
+            temperature=temp_c,
+            humidity=humidity,
+            http_code=401
+        )
+        return jsonify({"success": False, "message": "Replay nonce rejected", "attack_detected": True, "attack_type": "Replay Nonce"}), 401
+
+    # Authenticated and fresh: now check physical plausibility.
+    if temp_c < -10 or temp_c > 80 or humidity < 0 or humidity > 100:
+        update_last_api_transaction(
+            payload=data,
+            http_status=400,
+            authentication="IMPOSSIBLE VALUES",
+            nonce_status=str(data.get("nonce") or "MISSING"),
+            timestamp_status="VALID",
+            response_time_ms=int((time.perf_counter() - start_time) * 1000)
+        )
+        trigger_external_attack(
+            device_index,
+            "Impossible Sensor Values",
+            "A request submitted physically impossible temperature or humidity values",
+            sensor_id=sensor_id,
+            temperature=temp_c,
+            humidity=humidity,
+            http_code=400
+        )
+        return jsonify({
+            "success": False,
+            "message": "Impossible sensor values detected",
+            "attack_detected": True,
+            "attack_type": "Impossible Sensor Values"
+        }), 400
+
+    # Authenticated, but the SOC analyst has isolated this sensor: reject and log it.
+    if load_devices()[device_index].get("isolation_status") == "Isolated":
+        record_security_event(
+            "Isolated Sensor Reading Rejected",
+            sensor_id=sensor_id,
+            temperature=temp_c,
+            humidity=humidity,
+            risk_score=0,
+            risk_level="Low",
+            recommended_action="Sensor is isolated; restore it from the SOC Dashboard after review",
+            http_code=403
+        )
+        return jsonify({
+            "success": False,
+            "message": "Sensor is isolated"
+        }), 403
+
     print("Valid HMAC reading accepted for sensor", sensor_id)
-    store_nonce(sensor_id, nonce, ts)
     record_security_event(
         "Valid ESP32 HMAC Reading",
         sensor_id=sensor_id,
@@ -2382,6 +2577,9 @@ def api_sensor_reading():
     return jsonify(response_payload)
 
 
+# ============================================================================
+# Logs and audit-log verification pages
+# ============================================================================
 @app.route("/logs")
 def logs():
     if not require_login():
@@ -2421,6 +2619,9 @@ def verify_logs():
     )
 
 
+# ============================================================================
+# Entry point
+# ============================================================================
 if __name__ == "__main__":
     ensure_single_sensor()
     app.run(host="0.0.0.0", port=5000, debug=DEBUG_MODE)

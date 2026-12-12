@@ -18,12 +18,6 @@
   RED LED            -> GPIO 19
   BLUE LED           -> GPIO 23
 
-  MicroSD:
-  CS                 -> GPIO 32
-  SCK                -> GPIO 14
-  MOSI               -> GPIO 25
-  MISO               -> GPIO 27
-
   Optional buzzer    -> GPIO 33
 
   ------------------------------------------------------------
@@ -45,14 +39,10 @@
   2C <= temperature <= 8C
 
   WARNING:
-  temperature < 2C
-
-  OR
-
   8C < temperature < 13C
 
   CRITICAL:
-  temperature >= 13C
+  temperature >= 13C  OR  temperature < 2C
 
   ============================================================
 */
@@ -73,7 +63,6 @@
 #include <RTClib.h>
 
 #include <SPI.h>
-#include <SD.h>
 
 #include "mbedtls/md.h"
 #include "esp_system.h"
@@ -109,10 +98,6 @@ const char* SENSOR_ID =
 #define SDA_PIN     21
 #define SCL_PIN     22
 
-#define SD_SCK      14
-#define SD_MOSI     25
-#define SD_MISO     27
-#define SD_CS       32
 
 #define BUZZER_PIN  33
 
@@ -177,13 +162,6 @@ RTC_DS3231 rtc;
 
 
 // ============================================================
-// MICROSD
-// ============================================================
-
-SPIClass sdSPI(VSPI);
-
-
-// ============================================================
 // SENSOR VALUES
 // ============================================================
 
@@ -204,14 +182,9 @@ String environmentStatus =
 String rtcStatus =
   "STARTING";
 
-String sdBackupStatus =
-  "SD_MISSING";
-
 bool oledOK = false;
 
 bool rtcOK = false;
-
-bool sdOK = false;
 
 bool sensorFailure = true;
 
@@ -293,8 +266,9 @@ String classifyEnvironment(
   // Temperature critical
   // ----------------------------------
 
-  if (temp >= 13.0) {
+  if (temp >= 13.0 || temp < 2.0) {
 
+    // >= 13 C is too warm; < 2 C risks freezing the products
     return "CRITICAL";
   }
 
@@ -317,11 +291,8 @@ String classifyEnvironment(
   // ----------------------------------
 
   if (
-    temp < 2.0 ||
-    (
-      temp > 8.0 &&
-      temp < 13.0
-    )
+    temp > 8.0 &&
+    temp < 13.0
   ) {
 
     return "WARNING";
@@ -909,6 +880,9 @@ String generateHMAC(
     );
 
 
+  unsigned long hmacStartUs =
+    micros();
+
   mbedtls_md_hmac(
 
     mdInfo,
@@ -926,6 +900,15 @@ String generateHMAC(
     message.length(),
 
     hmacResult
+  );
+
+  // For the paper: time of the HMAC-SHA-256 computation only
+  Serial.print(
+    "HMAC time (us): "
+  );
+
+  Serial.println(
+    micros() - hmacStartUs
   );
 
 
@@ -958,191 +941,6 @@ String generateHMAC(
   return String(
     hexOutput
   );
-}
-
-
-// ============================================================
-// MICROSD INITIALIZATION
-// ============================================================
-
-void initializeSD() {
-
-  sdSPI.begin(
-    SD_SCK,
-    SD_MISO,
-    SD_MOSI,
-    SD_CS
-  );
-
-
-  if (
-    !SD.begin(
-      SD_CS,
-      sdSPI
-    )
-  ) {
-
-    sdOK =
-      false;
-
-
-    sdBackupStatus =
-      "SD_MISSING";
-
-
-    Serial.println(
-      "MicroSD unavailable"
-    );
-
-
-    return;
-  }
-
-
-  if (
-    SD.cardType() ==
-    CARD_NONE
-  ) {
-
-    sdOK =
-      false;
-
-
-    sdBackupStatus =
-      "SD_MISSING";
-
-
-    Serial.println(
-      "No MicroSD card inserted"
-    );
-
-
-    return;
-  }
-
-
-  sdOK =
-    true;
-
-
-  sdBackupStatus =
-    "NOT_REQUIRED";
-
-
-  Serial.println(
-    "MicroSD ready"
-  );
-}
-
-
-// ============================================================
-// SAVE OFFLINE READING
-// ============================================================
-
-bool saveOfflineReading(
-  uint32_t timestamp
-) {
-
-  if (!sdOK) {
-
-    sdBackupStatus =
-      "BACKUP_UNAVAILABLE";
-
-
-    Serial.println(
-      "Offline backup unavailable - no SD"
-    );
-
-
-    return false;
-  }
-
-
-  bool newFile =
-    !SD.exists(
-      "/offline.csv"
-    );
-
-
-  File file =
-    SD.open(
-      "/offline.csv",
-      FILE_APPEND
-    );
-
-
-  if (!file) {
-
-    sdBackupStatus =
-      "BACKUP_FAILED";
-
-
-    Serial.println(
-      "SD backup failed"
-    );
-
-
-    return false;
-  }
-
-
-  if (newFile) {
-
-    file.println(
-      "timestamp,temperature,humidity,dht22_temperature,status"
-    );
-  }
-
-
-  file.print(
-    timestamp
-  );
-
-  file.print(",");
-
-
-  file.print(
-    temperature,
-    2
-  );
-
-  file.print(",");
-
-
-  file.print(
-    humidity,
-    2
-  );
-
-  file.print(",");
-
-
-  file.print(
-    dhtTemperature,
-    2
-  );
-
-  file.print(",");
-
-
-  file.println(
-    environmentStatus
-  );
-
-
-  file.close();
-
-
-  sdBackupStatus =
-    "BACKUP_SAVED";
-
-
-  Serial.println(
-    "Offline reading saved to SD"
-  );
-
-
-  return true;
 }
 
 
@@ -1342,9 +1140,6 @@ void sendToFlask() {
     );
 
 
-    saveOfflineReading(
-      timestamp
-    );
 
 
     return;
@@ -1446,12 +1241,6 @@ void sendToFlask() {
 
 
   payload +=
-    "\"sd_backup_status\":\"" +
-    sdBackupStatus +
-    "\",";
-
-
-  payload +=
     "\"dht22_temperature\":" +
     String(
       dhtTemperature,
@@ -1497,9 +1286,6 @@ void sendToFlask() {
       true;
 
 
-    saveOfflineReading(
-      timestamp
-    );
 
 
     return;
@@ -1569,17 +1355,6 @@ void sendToFlask() {
       false;
 
 
-    if (sdOK) {
-
-      sdBackupStatus =
-        "NOT_REQUIRED";
-    }
-
-    else {
-
-      sdBackupStatus =
-        "SD_MISSING";
-    }
   }
 
 
@@ -1648,9 +1423,6 @@ void sendToFlask() {
     );
 
 
-    saveOfflineReading(
-      timestamp
-    );
   }
 
 
@@ -2373,13 +2145,6 @@ void setup() {
       "OLED: FAILED"
     );
   }
-
-
-  // ==========================================================
-  // MICROSD
-  // ==========================================================
-
-  initializeSD();
 
 
   // ==========================================================

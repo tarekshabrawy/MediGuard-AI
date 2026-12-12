@@ -1,0 +1,16 @@
+MediGuard AI - Wokwi wiring diagram (for Fig. 2 bottom in the paper)
+
+1. Go to https://wokwi.com and start a new ESP32 project.
+2. Click the "diagram.json" tab, select everything (Ctrl+A) and paste the contents of diagram.json.
+3. The parts and wires appear on the right. Drag parts to tidy the layout if wires overlap.
+4. Take a screenshot of the circuit only and save it as  wiring_diagram.png
+5. Upload wiring_diagram.png to the "figures" folder in Overleaf.
+
+Pin map (same as the firmware):
+  DS18B20 data -> GPIO13 (4.7k pull-up to 3V3)
+  DHT22 data   -> GPIO26
+  OLED + RTC   -> SDA GPIO21, SCL GPIO22
+  MicroSD      -> CS 32, SCK 14, MOSI 25, MISO 27
+  LEDs         -> green 16, yellow 17, orange 18, red 19, blue 23 (220 ohm each)
+
+Note: Wokwi has no DS3231, so the RTC is shown as a DS1307 (same I2C wiring).

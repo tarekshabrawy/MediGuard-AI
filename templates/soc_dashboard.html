@@ -3,7 +3,19 @@
 <head>
     <title>SOC Dashboard - MediGuard AI</title>
     <link rel="stylesheet" href="/static/style.css">
-<style>button.mini-btn{border:none;cursor:pointer;font:inherit;}</style>
+<style>button.mini-btn{border:none;cursor:pointer;font:inherit;}
+.event-counters{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin:4px 0 16px;}
+.event-counter{border-radius:12px;padding:12px 16px;background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.08);display:flex;flex-direction:column;gap:4px;}
+.event-counter span{font-size:12px;opacity:.75;text-transform:uppercase;letter-spacing:.04em;}
+.event-counter strong{font-size:22px;}
+.event-counter.ok{border-color:rgba(34,197,94,.45);} .event-counter.ok strong{color:#4ade80;}
+.event-counter.bad{border-color:rgba(255,94,94,.45);} .event-counter.bad strong{color:#ff7a7a;}
+.event-counter.warn{border-color:rgba(250,204,21,.45);} .event-counter.warn strong{color:#facc15;}
+.event-counter.info strong{font-size:15px;opacity:.85;}
+#eventLogBody tr.ev-bad{background:rgba(255,94,94,0.07);}
+#eventLogBody tr.ev-ok{background:rgba(34,197,94,0.05);}
+@media (max-width:900px){.event-counters{grid-template-columns:repeat(2,minmax(0,1fr));}}
+</style>
 </head>
 <body>
 
@@ -123,7 +135,6 @@
                             <th>Hardware Profile</th>
                             <th>Local Alert</th>
                             <th>RTC</th>
-                            <th>Offline Backup</th>
                             <th>Isolation</th>
                             <th>Incident Response</th>
                         </tr>
@@ -133,8 +144,8 @@
                         {% for device in devices %}
                         <tr>
                             <td>{{ device.device_name }}</td>
-                            <td>{{ device.temperature_c }}</td>
-                            <td>{{ device.humidity }}</td>
+                            <td>{% if device.security_status == "Sensor Disconnected" %}-{% else %}{{ device.temperature_c }}{% endif %}</td>
+                            <td>{% if device.security_status == "Sensor Disconnected" %}-{% else %}{{ device.humidity }}{% endif %}</td>
 
                             <td>
                                 {% if device.status == "Normal" %}
@@ -219,7 +230,6 @@
                             <td>{{ device.hardware_profile or "Not reported" }}</td>
                             <td>{{ device.local_alert or "Not reported" }}</td>
                             <td>{{ device.rtc_status or "Not reported" }}</td>
-                            <td>{{ device.sd_backup_status or "Not reported" }}</td>
 
                             <td>
                                 {% if device.isolation_status == "Isolated" %}
@@ -240,6 +250,39 @@
                             </td>
                         </tr>
                         {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+        </section>
+
+        <section class="panel animated-panel">
+            <div class="panel-head">
+                <div>
+                    <h2>Live Request Log</h2>
+                    <p>Every request to the sensor API since the server started: accepted readings and rejected attacks, newest first.</p>
+                </div>
+            </div>
+
+            <div class="event-counters">
+                <div class="event-counter ok"><span>Accepted</span><strong id="evAccepted">{{ event_counts.accepted }}</strong></div>
+                <div class="event-counter bad"><span>Rejected</span><strong id="evRejected">{{ event_counts.rejected }}</strong></div>
+                <div class="event-counter warn"><span>Rate-limit alerts (429)</span><strong id="evRateLimited">{{ event_counts.rate_limited }}</strong></div>
+                <div class="event-counter info"><span>Since</span><strong id="evSince">{{ event_counts.since }}</strong></div>
+            </div>
+
+            <div class="table-wrap">
+                <table>
+                    <thead>
+                        <tr>
+                            <th>Time</th>
+                            <th>Event</th>
+                            <th>Source</th>
+                            <th>HTTP</th>
+                            <th>Outcome</th>
+                        </tr>
+                    </thead>
+                    <tbody id="eventLogBody">
+                        <tr><td colspan="5">Waiting for requests...</td></tr>
                     </tbody>
                 </table>
             </div>
@@ -414,8 +457,8 @@ function renderSocDevices(devices) {
     tbody.innerHTML = devices.map((device, index) => `
         <tr>
             <td>${device.device_name || "-"}</td>
-            <td>${device.temperature_c ?? "-"}</td>
-            <td>${device.humidity ?? "-"}</td>
+            <td>${device.security_status === "Sensor Disconnected" ? "-" : (device.temperature_c ?? "-")}</td>
+            <td>${device.security_status === "Sensor Disconnected" ? "-" : (device.humidity ?? "-")}</td>
             <td>${statusBadge(device.status)}</td>
             <td>${device.environment_reason || "-"}</td>
             <td>${anomalyBadge(device.anomaly_status)}</td>
@@ -428,7 +471,6 @@ function renderSocDevices(devices) {
             <td>${device.hardware_profile || "Not reported"}</td>
             <td>${device.local_alert || "Not reported"}</td>
             <td>${device.rtc_status || "Not reported"}</td>
-            <td>${device.sd_backup_status || "Not reported"}</td>
             <td>${isolationBadge(device.isolation_status)}</td>
             <td>
                 <div class="control-buttons">
@@ -616,6 +658,41 @@ function setupMatrixFilters() {
     matrixBody.dataset.filtersBound = "true";
 }
 
+function escapeHtml(value) {
+    return String(value ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+}
+
+function outcomeBadge(code) {
+    if (code === "200") return badge("ACCEPTED", "green");
+    if (code === "429") return badge("RATE-LIMITED", "yellow");
+    if (code === "403") return badge("ISOLATED", "orange");
+    if (code === "503") return badge("OFFLINE", "gray");
+    return badge("REJECTED", "red");
+}
+
+function renderEventLog(events, counts) {
+    const tbody = document.getElementById("eventLogBody");
+    if (!tbody) return;
+    if (counts) {
+        document.getElementById("evAccepted").innerText = counts.accepted ?? 0;
+        document.getElementById("evRejected").innerText = counts.rejected ?? 0;
+        document.getElementById("evRateLimited").innerText = counts.rate_limited ?? 0;
+        document.getElementById("evSince").innerText = counts.since || "-";
+    }
+    if (!events || !events.length) {
+        tbody.innerHTML = '<tr><td colspan="5">Waiting for requests...</td></tr>';
+        return;
+    }
+    tbody.innerHTML = events.map(e => `
+        <tr class="${e.http_code === "200" ? "ev-ok" : "ev-bad"}">
+            <td>${escapeHtml(e.timestamp)}</td>
+            <td>${escapeHtml(e.event)}</td>
+            <td>${escapeHtml(e.source)}</td>
+            <td>${escapeHtml(e.http_code)}</td>
+            <td>${outcomeBadge(e.http_code)}</td>
+        </tr>`).join("");
+}
+
 function updateSocStats(stats) {
     document.getElementById("socStatTotal").innerText = stats.total;
     document.getElementById("socStatEnvironment").innerText = stats.environment_state || "NORMAL";
@@ -637,6 +714,7 @@ async function fetchSocLiveData() {
         updateSocStats(data.stats);
         renderSocDevices(data.devices);
         renderVulnerabilityMatrix(data.vulnerability_risks);
+        renderEventLog(data.event_log, data.event_counts);
         setupMatrixFilters();
         checkDashboardAlert();
 

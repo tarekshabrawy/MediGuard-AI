@@ -1,7 +1,11 @@
-Flask
-joblib
-numpy
-pandas
-python-dotenv
-requests
-scikit-learn
+# Backend
+Flask>=3.0
+python-dotenv>=1.0
+joblib>=1.3
+numpy>=1.26
+pandas>=2.1
+scikit-learn>=1.5
+# Paper figures (make_charts.py)
+matplotlib>=3.8
+# Attack-test harness
+requests>=2.31

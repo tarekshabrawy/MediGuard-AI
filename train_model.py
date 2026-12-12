@@ -1,18 +1,26 @@
 """
-train_model.py - MediGuard AI Aligned Three-Model Training
+train_model.py - trains the two models used by the MediGuard AI backend.
 
-This version trains the models to match the project logic:
+Data: the public Zenodo dataset "Temperature and Humidity Time Series of Cold
+Storage Room Monitoring" (record 15130001). Put the preprocessed files in
+data/zenodo_cold_storage/Preprocessed/SENSOR*_preprocessed.csv.
 
 1. condition_model.pkl
-   Predicts Normal/Critical from sensor readings.
+   Random Forest that reproduces the cold-storage rules (Normal / Warning /
+   Critical, see label_by_cold_storage). It is a consistency check of the
+   policy, not an independent AI contribution.
 
-2. anomaly_model.pkl
-   Learns safe medical storage behavior and detects abnormal readings.
+2. anomaly_model.pkl (+ anomaly_feature_columns.pkl)
+   Detects abnormal SENSOR BEHAVIOUR (spikes, drift, stuck, impossible and
+   noisy values) from 10 sliding-window features. Random Forest is compared
+   with Isolation Forest and the better model is saved. Results go to
+   evaluation_results/.
 
-3. attack_model.pkl
-   Predicts Normal Operation / Environmental Failure / Possible Cyber Attack.
+Machine learning is NOT used to detect cyber attacks: attacks are rejected by
+the deterministic checks in app.py (HMAC, timestamp, nonce, validation).
+For the full evaluation used in the paper run review_experiments.py.
 
-This fixes the issue where ML prediction and anomaly were always Critical/Anomalous.
+Usage:  python train_model.py
 """
 
 import pandas as pd
@@ -149,24 +157,30 @@ def load_dataset_from_data_folder(data_dir="data"):
 
 
 def label_by_cold_storage(temp, humidity):
-    # Cold-storage rules
-    # Normal: 2 <= temp <= 8
-    # Warning: 8 < temp < 13 (we'll use up to 12.5 as warning)
-    # Critical: temp >= 13
+    # Cold-storage policy (paper Table "Cold-Storage Condition Rules"):
+    # temperature and humidity are rated separately; the final label is the more severe.
+    #   Temperature: Normal 2-8 C | Warning >8 and <13 C | Critical >=13 C or <2 C (freezing)
+    #   Humidity:    Normal 30-80% | Warning 20-30% or 80-90% | Critical <20% or >90%
     if pd.isna(temp):
         return 'Normal'
 
-    if 2.0 <= temp <= 8.0 and (30 <= humidity <= 80):
-        return 'Normal'
-    if 8.0 < temp < 13.0 or humidity < 30 or humidity > 80:
-        # Slight deviations map to Warning, extreme humidity to Critical
-        if temp >= 13.0 or humidity < 20 or humidity > 90:
-            return 'Critical'
-        return 'Warning'
-    if temp >= 13.0:
-        return 'Critical'
+    if temp >= 13.0 or temp < 2.0:
+        temp_level = 2
+    elif temp > 8.0:
+        temp_level = 1
+    else:
+        temp_level = 0
 
-    return 'Normal'
+    if pd.isna(humidity):
+        hum_level = 0
+    elif humidity < 20 or humidity > 90:
+        hum_level = 2
+    elif humidity < 30 or humidity > 80:
+        hum_level = 1
+    else:
+        hum_level = 0
+
+    return ['Normal', 'Warning', 'Critical'][max(temp_level, hum_level)]
 
 
 def prepare_features_from_df(df):
@@ -338,7 +352,7 @@ def main():
         data_df = prepare_features_from_df(df)
 
     # Before training, remove old model artifacts to ensure fresh training
-    for f in ["condition_model.pkl", "anomaly_model.pkl", "attack_model.pkl", "model.pkl", "feature_columns.pkl"]:
+    for f in ["condition_model.pkl", "anomaly_model.pkl", "model.pkl", "feature_columns.pkl"]:
         try:
             if os.path.exists(f):
                 os.remove(f)
@@ -559,65 +573,11 @@ def main():
         print('Comparison saved to evaluation_results/anomaly_model_comparison.csv')
         print('Detailed evaluation at evaluation_results/anomaly_evaluation.txt')
 
-    # =========================
-    # MODEL 3: ATTACK MODEL
-    # =========================
-    attack_rows = []
-
-    for _ in range(4000):
-        environmental_risk = random.randint(0, 100)
-        vulnerability_score = random.randint(0, 100)
-        anomaly_flag = random.choice([0, 1])
-        critical_prediction = 1 if environmental_risk >= 70 else 0
-
-        if environmental_risk < 30:
-            attack_label = "Normal Operation"
-        elif environmental_risk >= 70 and vulnerability_score >= 60 and anomaly_flag == 1:
-            attack_label = "Possible Cyber Attack"
-        elif environmental_risk >= 70:
-            attack_label = "Possible Environmental Failure"
-        elif anomaly_flag == 1 or vulnerability_score >= 60:
-            attack_label = "Suspicious Behavior"
-        else:
-            attack_label = "Cold-Storage Warning"
-
-        attack_rows.append({
-            "environmental_risk": environmental_risk,
-            "vulnerability_score": vulnerability_score,
-            "anomaly_flag": anomaly_flag,
-            "critical_prediction": critical_prediction,
-            "attack_label": attack_label
-        })
-
-    attack_df = pd.DataFrame(attack_rows)
-
-    attack_X = attack_df[["environmental_risk", "vulnerability_score", "anomaly_flag", "critical_prediction"]]
-    attack_y = attack_df["attack_label"]
-
-    attack_X_train, attack_X_test, attack_y_train, attack_y_test = train_test_split(
-        attack_X,
-        attack_y,
-        test_size=0.2,
-        random_state=42
-    )
-
-    attack_model = RandomForestClassifier(n_estimators=120, random_state=42)
-    attack_model.fit(attack_X_train, attack_y_train)
-
-    attack_pred = attack_model.predict(attack_X_test)
-
-    print("\n=== Attack Detection Model ===")
-    print("Accuracy:", accuracy_score(attack_y_test, attack_pred))
-    print(classification_report(attack_y_test, attack_pred))
-
-    joblib.dump(attack_model, "attack_model.pkl")
-
     joblib.dump(FEATURES, "feature_columns.pkl")
 
     print("\nAll models trained and saved:")
     print("- condition_model.pkl")
     print("- anomaly_model.pkl")
-    print("- attack_model.pkl")
     print("- feature_columns.pkl")
 
 

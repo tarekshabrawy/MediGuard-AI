@@ -1,0 +1,12 @@
+Source: secure_logs.db + audit_anchor.json   rows: 2216   middle row id: 1109
+
+A0  untouched copy                                 -> VALID    (chain and anchor match)  [as expected]
+A1  change one temperature (+10 C)                 -> DETECTED (chain broken at row id 1109)  [as expected]
+A2  delete one middle row                          -> DETECTED (chain broken at row id 1110)  [as expected]
+A3  delete newest 3 rows (tail truncation)         -> DETECTED (end of log does not match anchor (anchor id 2216, log id 2213))  [as expected]
+A4  restore an older copy of the DB                -> DETECTED (end of log does not match anchor (anchor id 2216, log id 2213))  [as expected]
+A5  change a row + recompute whole chain           -> DETECTED (end of log does not match anchor (anchor id 2216, log id 2216))  [as expected]
+A6  restore older DB AND older anchor together     -> VALID    (chain and anchor match)  [as expected]
+
+A6 is reported as VALID = the attack is NOT detected (expected limitation: keep the
+anchor on a separate machine or write-once storage the attacker cannot roll back).
